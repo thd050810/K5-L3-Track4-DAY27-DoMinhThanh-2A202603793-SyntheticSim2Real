@@ -1,0 +1,22 @@
+{
+  "dedup_decontamination": {
+    "candidates_in": 461,
+    "dropped_val_leak": 27,
+    "dropped_duplicate": 113,
+    "kept_final": 321
+  },
+  "informative_budget_selected": 140,
+  "oversample_15x_nominal_samples": 852.0,
+  "oversample_15x_ess": 215.274021,
+  "fresh_equal_count_ess": 852.0,
+  "funnel": {
+    "raw_total": 640,
+    "after_label_trust": 461,
+    "after_dedup_decontam": 321,
+    "after_informative_budget": 140,
+    "dropped_missing": 59,
+    "dropped_low_iou": 59,
+    "dropped_ghost": 61,
+    "dropped_dup_or_leak": 140
+  }
+}

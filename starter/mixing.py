@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 import numpy as np
+from lib.model import train_detector_head
+
+from starter.audit import slice_metrics
+from starter.curation import dedup_and_decontaminate
+from starter.label_trust import filter_label_trust
+from starter.sim_adapt import apply_targeted_dr, estimate_real_gap, sanitize_sim_pool
 
 
 def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
@@ -23,8 +29,8 @@ def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: i
         lo, hi = edges[i], edges[i + 1]
         m = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
         if int(np.sum(m)) > 0:
-            errs.append(abs(float(np.mean(y[m])) - float(np.mean(p[m]))))
-    return float(np.mean(errs)) if errs else 0.0
+            errs.append(np.sum(m) / n * abs(float(np.mean(y[m])) - float(np.mean(p[m]))))
+    return float(np.sum(errs))
 
 
 def make_same_budget_mix(
@@ -44,7 +50,14 @@ def make_same_budget_mix(
           ghép nối `[real_X, synth_X]` và `[real_y, synth_y]` với trọng số sao cho tổng trọng số thật bằng
           `(1 - alpha) * B` và tổng trọng số tổng hợp bằng `alpha * B` (phân đều trong mỗi nguồn).
     """
-    raise NotImplementedError("TODO CP5: make_same_budget_mix")
+
+    if not 0.0 <= alpha <= 0.95:
+        raise ValueError(f"alpha phải nằm trong [0, 0.95], nhận {alpha}")
+    n_r, n_s = len(real_y), len(synth_y)
+    if alpha <= 0.0 or n_s == 0:
+        return real_X.copy(), real_y.copy(), np.ones(n_r, dtype=float)
+    w = np.concatenate([np.full(n_r, 1.0 - alpha), np.full(n_s, alpha * n_r / n_s)])
+    return np.vstack([real_X, synth_X]), np.concatenate([real_y, synth_y]), w
 
 
 def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict:
@@ -66,7 +79,28 @@ def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict
         `selected_night_rain_recall`, `selected_day_clear_f1`, `selected_day_clear_recall`,
         `eligible_alphas`, `rejected_alphas`.
     """
-    raise NotImplementedError("TODO CP5: select_mix_ratio")
+
+    guard = lambda r: r.get("day_clear_f1", r["day_clear_recall"])
+    rows = sorted(sweep_rows, key=lambda r: r["alpha"])
+    base = rows[0]
+    floor_f1 = guard(base) - max_day_drop
+    eligible = [r for r in rows if guard(r) + 1e-12 >= floor_f1
+                and r["day_clear_recall"] + 1e-12 >= base["day_clear_recall"] - max_day_drop]
+    best = eligible[0]
+    for r in eligible[1:]:
+        if r["night_rain_recall"] > best["night_rain_recall"] + 1e-9:
+            best = r
+    ok = [r["alpha"] for r in eligible]
+    return {
+        "selected_alpha": best["alpha"],
+        "baseline_day_clear_f1": guard(base),
+        "min_allowed_day_clear_f1": floor_f1,
+        "selected_night_rain_recall": best["night_rain_recall"],
+        "selected_day_clear_f1": guard(best),
+        "selected_day_clear_recall": best["day_clear_recall"],
+        "eligible_alphas": ok,
+        "rejected_alphas": [r["alpha"] for r in rows if r["alpha"] not in ok],
+    }
 
 
 def calibrate_decision_threshold(
@@ -84,7 +118,30 @@ def calibrate_decision_threshold(
 
     Trả về dict: `{"threshold": float, "night_rain_f1": float, "night_rain_recall": float, "day_clear_fpr": float}`.
     """
-    raise NotImplementedError("TODO CP5: calibrate_decision_threshold")
+
+    y = np.asarray(y_true).astype(int).ravel()
+    p = np.asarray(y_prob, dtype=float).ravel()
+    s = np.asarray(slice_ids).ravel()
+    rows = []
+    for th in (round(0.15 + 0.05 * i, 2) for i in range(15)):
+        pred = p >= th
+        nr = s == 3
+        tp = int(np.sum(pred & nr & (y == 1)))
+        fp = int(np.sum(pred & nr & (y == 0)))
+        fn = int(np.sum(~pred & nr & (y == 1)))
+        neg = (s == 0) & (y == 0)
+        rows.append({
+            "threshold": th,
+            "night_rain_f1": 2 * tp / (2 * tp + fp + fn) if tp else 0.0,
+            "night_rain_recall": tp / (tp + fn) if tp + fn else 0.0,
+            "day_clear_fpr": float(pred[neg].mean()) if neg.any() else 0.0,
+        })
+    ok = [r for r in rows if r["day_clear_fpr"] <= max_day_fpr]
+    if not ok:
+        low = min(r["day_clear_fpr"] for r in rows)
+        ok = [r for r in rows if r["day_clear_fpr"] == low]
+    top = max(r["night_rain_f1"] for r in ok)
+    return min((r for r in ok if r["night_rain_f1"] >= top - 1e-9), key=lambda r: abs(r["threshold"] - 0.5))
 
 
 def build_v2_recipe(
@@ -118,4 +175,28 @@ def build_v2_recipe(
         - Bảo vệ `day_clear` F1 không tụt quá ngưỡng,
         - Giữ sai số hiệu chuẩn `ECE` thấp (không đoán quá tự tin sai lệch).
     """
-    raise NotImplementedError("TODO CP5: build_v2_recipe")
+    # 1. Dữ liệu AI sinh: cổng tin cậy nhãn, rồi khử trùng và khử rò rỉ so với val thật.
+    keep, _ = filter_label_trust(gen_pack)
+    keep, _ = dedup_and_decontaminate(gen_pack["emb"], keep, real_val_X)
+    gen_X, gen_y = gen_pack["emb"][keep], gen_pack["label"][keep]
+    # 2. Sim: bỏ khung hỏng, căn về miền đêm mưa thật bằng Targeted DR.
+    sim_X, sim_y, _ = sanitize_sim_pool(sim_embs, sim_labels)
+    if len(sim_y):
+        sim_X = apply_targeted_dr(sim_X, estimate_real_gap(sim_X, real_unlabeled_nr), seed=0)
+    synth_X = np.vstack([gen_X, sim_X])
+    synth_y = np.concatenate([gen_y, sim_y])
+
+    # 3. Chọn alpha và ngưỡng trên val thật, theo cùng kiểu phạt: F1 đêm mưa - tụt F1 ban ngày - ECE.
+    day = real_val_slices == 0
+    best = base_day_f1 = None
+    for alpha in (0.0, 0.1, 0.2, 0.3, 0.45, 0.65, 0.85):
+        head = train_detector_head(*make_same_budget_mix(real_train_X, real_train_y, synth_X, synth_y, alpha))
+        prob = head.predict_proba(real_val_X)
+        cal = calibrate_decision_threshold(real_val_y, prob, real_val_slices)
+        day_f1 = slice_metrics(real_val_y[day], prob[day], real_val_slices[day], cal["threshold"])["overall"]["f1"]
+        base_day_f1 = day_f1 if base_day_f1 is None else base_day_f1
+        score = (cal["night_rain_f1"] - 12.0 * max(0.0, base_day_f1 - 0.025 - day_f1)
+                 - 5.0 * max(0.0, expected_calibration_error(real_val_y, prob) - 0.06))
+        if best is None or score > best[0] + 1e-9:
+            best = (score, head, cal["threshold"])
+    return {"w": best[1].w, "b": best[1].b, "threshold": best[2]}
